@@ -543,7 +543,8 @@ const stations = [
 let currentStation = 1;
 
 let apiKey = localStorage.getItem('banxing_m6_api_key') || '';
-const urlKey = new URLSearchParams(window.location.search).get('key');
+const urlKey = new URLSearchParams(window.location.hash.slice(1)).get('key') || new URLSearchParams(window.location.search).get('key');
+if (urlKey) { window.history.replaceState(null, '', window.location.pathname); } // 讀到 Key 先從網址列擦掉
 if (urlKey) { apiKey = urlKey; localStorage.setItem('banxing_m6_api_key', apiKey); }
 let history = [];
 
@@ -579,6 +580,7 @@ function exportChat() {
 }
 
 function clearChat() {
+  if (busy) return; // 等回覆時不能清除，避免舊回覆寫回新對話
   if (!confirm('確定要清除所有對話記錄嗎？此動作無法復原。')) return;
   history = [];
   currentStation = 1;
@@ -604,6 +606,36 @@ function updateStation(n) {
   currentStation = n;
 }
 
+// ---- 顯示用小工具（PR：修正星號與特殊符號顯示）----
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+// 把教練回覆裡的 **粗體**、標題、條列轉成正常顯示（先跳脫 HTML，避免 < > 被吃掉）
+function renderMd(text) {
+  return escapeHtml(text)
+    .split('\n')
+    .map(line => {
+      if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) return '';
+      line = line.replace(/^\s*#{1,6}\s+(.+)$/, '<strong>$1</strong>');
+      line = line.replace(/^(\s*)[-*]\s+/, '$1• ');
+      line = line.replace(/\*\*\*(.+?)\*\*\*/g, '<strong>$1</strong>');
+      line = line.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+      return line.replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?![*\w])/g, '$1<em>$2</em>');
+    })
+    .join('<br>');
+}
+// 把 API 錯誤換成看得懂的中文
+function friendlyError(status, err) {
+  const m = (err && err.message) || '';
+  if (status === 401) return 'API Key 不正確，請到上方重新輸入並按確認。';
+  if (status === 402 || /credit balance/i.test(m)) return 'API 額度用完了，請到 console.anthropic.com 儲值後再送一次。';
+  if (status === 403) return '這組 API Key 沒有使用權限，請到 console.anthropic.com 確認。';
+  if (status === 429) return '短時間內送太多次了，請等一分鐘再送。';
+  if (status === 529 || status === 503 || /overloaded/i.test(m)) return 'AI 伺服器現在很忙，請等幾秒再送一次。';
+  if (status >= 500) return 'AI 伺服器暫時出問題，請稍後再送一次。';
+  return '請稍後再送一次。' + (m ? '（' + m + '）' : '');
+}
+
 const $msgs = document.getElementById('messages');
 const $input = document.getElementById('user-input');
 const $btn = document.getElementById('send-btn');
@@ -621,9 +653,7 @@ function addBot(text, chips) {
   row.className = 'msg-row bot';
 
   // 處理換行和格式
-  const formatted = text
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/\n/g, '<br>');
+  const formatted = renderMd(text);
 
   row.innerHTML = `<div class="msg-avatar">🌳</div><div><div class="bubble">${formatted}</div></div>`;
 
@@ -645,9 +675,10 @@ function addBot(text, chips) {
 function addUser(text) {
   const row = document.createElement('div');
   row.className = 'msg-row user';
-  row.innerHTML = `<div class="bubble">${text.replace(/\n/g,'<br>')}</div>`;
+  row.innerHTML = `<div class="bubble">${escapeHtml(text).replace(/\n/g,'<br>')}</div>`;
   $msgs.appendChild(row);
   $msgs.scrollTop = $msgs.scrollHeight;
+  return row;
 }
 
 function showTyping() {
@@ -658,54 +689,83 @@ function showTyping() {
   $msgs.scrollTop = $msgs.scrollHeight;
 }
 
+let busy = false;
+
 async function go(text) {
+  if (busy) return; // 等回覆時不再送出，避免同一句送兩次
   const msg = text || $input.value.trim();
   if (!msg) return;
   if (!apiKey) { alert('請先輸入並確認你的 Anthropic API Key'); return; }
-  $input.value = '';
-  $input.style.height = '44px';
-  addUser(msg);
-  history.push({ role: 'user', content: msg });
-  saveHistory();
-  showTyping();
-  $btn.disabled = true;
-
+  busy = true;
   try {
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-        'anthropic-dangerous-direct-browser-access': 'true'
-      },
-      body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
-        max_tokens: 1000,
-        system: SYSTEM_PROMPT,
-        messages: history
-      })
-    });
-    const data = await res.json();
+    $btn.disabled = true;
+    if (!text) { $input.value = ''; $input.style.height = '44px'; } // 點快捷選項時，不清掉打到一半的字
+    const userRow = addUser(msg);
+    history.push({ role: 'user', content: msg });
+    showTyping();
+
+    let failMsg = '', reply = '', stopReason = '';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120000); // 2 分鐘沒回應就放棄，不會卡住
+    try {
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true'
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-6',
+          max_tokens: 2000,
+          // 提示快取：教練指令和前面的對話重送時以快取價計費，回答內容不變
+          system: [{ type: 'text', text: SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }],
+          cache_control: { type: 'ephemeral' },
+          messages: history
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        failMsg = friendlyError(res.status, data.error);
+      } else if (data.stop_reason === 'refusal') {
+        failMsg = '這段內容教練沒辦法回答，換個方式描述看看。';
+      } else {
+        reply = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
+        stopReason = data.stop_reason;
+        if (!reply) failMsg = '沒有收到回覆，請再送一次。';
+      }
+    } catch (e) {
+      failMsg = e.name === 'AbortError' ? '等太久沒有收到回覆，請再送一次。' : '連不上網路，請確認網路連線後再送一次。';
+    } finally {
+      clearTimeout(timer);
+    }
+
     document.getElementById('typing')?.remove();
-    if (data.error) {
-      addBot('連線遇到問題：' + data.error.message);
+    if (failMsg) {
+      // 失敗的那句不留在紀錄裡，打的字放回輸入框，直接按 Enter 就能重送
+      history.pop();
+      userRow.remove();
+      const draft = $input.value;
+      $input.value = draft.trim() && draft.trim() !== msg ? msg + '\n' + draft : msg; // 等待時打的新字也保留
+      addBot('連線遇到問題：' + failMsg);
     } else {
-      const reply = data.content?.[0]?.text || '遇到一點問題，請再試一次。';
       history.push({ role: 'assistant', content: reply });
       saveHistory();
-      addBot(reply);
+      addBot(stopReason === 'max_tokens' ? reply + '\n\n（回覆太長被截斷了，可以輸入「繼續」讓我接著說。）' : reply);
     }
-  } catch(e) {
-    document.getElementById('typing')?.remove();
-    addBot('連線遇到問題，請確認 API Key 是否正確，然後再試一次。');
+  } finally {
+    // 不管成功或出錯都解鎖，不會卡住
+    busy = false;
+    $btn.disabled = false;
   }
-  $btn.disabled = false;
 }
 
 function sendMsg() { go(); }
 
 $input.addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return; // 注音選字中的 Enter 不送出
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); }
 });
 
