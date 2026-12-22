@@ -298,6 +298,9 @@
     background: #f9fbf9;
     border-bottom: 1px solid #dde8ee;
   }
+  #model-pick { display: flex; align-items: center; gap: 6px; margin-right: auto; font-size: 12px; color: #5a7a5a; white-space: nowrap; }
+  #model-select { padding: 3px 6px; border: 1px solid #c8ddc8; border-radius: 8px; font-size: 12px; background: #fff; color: #1a2e1a; }
+  @media (max-width: 480px) { #toolbar { flex-wrap: wrap; } #model-pick { flex: 0 0 100%; } } /* 手機：選單自己一排，按鈕才不會被擠成直的 */
   .tool-btn {
     padding: 4px 12px;
     border-radius: 20px;
@@ -358,6 +361,7 @@
   </div>
 
   <div id="toolbar">
+    <label id="model-pick">AI 模型 <select id="model-select" onchange="saveModel()"></select></label>
     <button class="tool-btn" onclick="exportChat()">📥 匯出對話</button>
     <button class="tool-btn danger" onclick="clearChat()">🗑 清除記錄</button>
   </div>
@@ -554,6 +558,21 @@ if (apiKey) {
   document.getElementById('api-key').value = apiKey;
 }
 
+// ---- AI 模型選單：第一個是預設。要增減模型只改這張表 ----
+// max_tokens：5.5 同樣的字會算成比較多 token，上限調高才能維持差不多的回覆長度
+const MODELS = [
+  { id: 'claude-sonnet-4-6', name: 'Sonnet 4.6（原本的）', params: { max_tokens: 2000 } },
+  { id: 'claude-sonnet-5-5', name: 'Sonnet 5.5（較新）', params: { max_tokens: 2600, thinking: { type: 'between_tools' } } } // 不先思考、直接回答，跟 4.6 一樣
+];
+const $model = document.getElementById('model-select');
+MODELS.forEach(m => $model.add(new Option(m.name, m.id)));
+const savedModel = localStorage.getItem('banxing_model');
+$model.value = MODELS.some(m => m.id === savedModel) ? savedModel : MODELS[0].id;
+
+function saveModel() {
+  localStorage.setItem('banxing_model', $model.value);
+}
+
 function saveKey() {
   const val = document.getElementById('api-key').value.trim();
   if (!val) { alert('請輸入 API Key'); return; }
@@ -704,6 +723,7 @@ async function go(text) {
     history.push({ role: 'user', content: msg });
     showTyping();
 
+    const model = MODELS.find(m => m.id === $model.value) || MODELS[0];
     let failMsg = '', reply = '', stopReason = '';
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 120000); // 2 分鐘沒回應就放棄，不會卡住
@@ -718,8 +738,8 @@ async function go(text) {
           'anthropic-dangerous-direct-browser-access': 'true'
         },
         body: JSON.stringify({
-          model: 'claude-sonnet-4-6',
-          max_tokens: 2000,
+          model: model.id,
+          ...model.params,
           // 提示快取：教練指令和前面的對話重送時以快取價計費，回答內容不變
           system: [{ type: 'text', text: SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }],
           cache_control: { type: 'ephemeral' },
